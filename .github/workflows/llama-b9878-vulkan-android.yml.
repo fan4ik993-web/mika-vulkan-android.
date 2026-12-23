@@ -1,0 +1,136 @@
+```yaml
+name: llama.cpp b9878 Vulkan Android arm64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-vulkan-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLAMA_COMMIT: 2da668617612d2df773f966e3b0ee22dc2beef7b
+      ANDROID_NDK_VERSION: 27.2.12479018
+      ANDROID_API: 26
+      VULKAN_SDK_VERSION: 1.4.313.2
+      INSTALL_PREFIX: ${{ github.workspace }}/vulkan-stage
+
+    steps:
+      - name: Set up Android SDK, NDK and CMake
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            ndk;27.2.12479018
+            cmake;3.31.6
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Install Vulkan SDK and glslc
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.313.2
+          cache: true
+          quiet: true
+
+      - name: Fetch the pinned llama.cpp source
+        shell: bash
+        run: |
+          git init llama.cpp
+          git -C llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C llama.cpp fetch --depth 1 origin "$LLAMA_COMMIT"
+          git -C llama.cpp checkout --detach FETCH_HEAD
+          test "$(git -C llama.cpp rev-parse HEAD)" = "$LLAMA_COMMIT"
+
+      - name: Check Vulkan build inputs
+        shell: bash
+        run: |
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          test -f "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          test -x "$VULKAN_SDK/bin/glslc"
+          test -f "$VULKAN_SDK/include/vulkan/vulkan.h"
+          test -f "$VULKAN_SDK/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake"
+          NDK_SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          VULKAN_LOADER="$(find "$NDK_SYSROOT/usr/lib/aarch64-linux-android" -path "*/${ANDROID_API}/libvulkan.so" -print -quit)"
+          test -n "$VULKAN_LOADER"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          echo "VULKAN_LOADER=$VULKAN_LOADER" >> "$GITHUB_ENV"
+          echo "glslc: $($VULKAN_SDK/bin/glslc --version | head -1)"
+          echo "Android Vulkan stub: $VULKAN_LOADER"
+
+      - name: Configure Android Vulkan backend
+        shell: bash
+        run: |
+          cmake -S llama.cpp -B build-android-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_BACKEND_DIR="$INSTALL_PREFIX/lib" \
+            -DGGML_VULKAN=ON \
+            -DGGML_NATIVE=OFF \
+            -DVulkan_INCLUDE_DIR="$VULKAN_SDK/include" \
+            -DVulkan_LIBRARY="$VULKAN_LOADER" \
+            -DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc" \
+            -DSPIRV-Headers_DIR="$VULKAN_SDK/share/cmake/SPIRV-Headers"
+
+      - name: Build and stage shared libraries
+        shell: bash
+        run: |
+          cmake --build build-android-arm64 --target install --parallel 2
+          NDK_SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          CXX_RUNTIME="$(find "$NDK_SYSROOT/usr/lib/aarch64-linux-android" -name libc++_shared.so -print -quit)"
+          test -n "$CXX_RUNTIME"
+          cp "$CXX_RUNTIME" "$INSTALL_PREFIX/lib/libc++_shared.so"
+
+      - name: Verify ABI and backend dependencies
+        shell: bash
+        run: |
+          test -f "$INSTALL_PREFIX/lib/libggml-vulkan.so"
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          : > vulkan-needed.txt
+          for library in "$INSTALL_PREFIX"/lib/*.so; do
+            test -f "$library" || continue
+            "$READELF" -h "$library" | grep -q 'AArch64'
+            echo "[$(basename "$library")]" >> vulkan-needed.txt
+            "$READELF" -d "$library" | sed -n 's/.*Shared library: \[\(.*\)\].*/NEEDED \1/p' >> vulkan-needed.txt
+          done
+          python3 - "$INSTALL_PREFIX/lib" vulkan-needed.txt <<'PY'
+          import pathlib, re, sys
+          libdir = pathlib.Path(sys.argv[1])
+          needed = re.findall(r'^NEEDED (.+)$', pathlib.Path(sys.argv[2]).read_text(), re.M)
+          system = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so', 'libvulkan.so'}
+          bundled = {p.name for p in libdir.glob('*.so')}
+          missing = sorted(set(needed) - bundled - system)
+          if missing:
+              raise SystemExit('Unbundled native dependencies: ' + ', '.join(missing))
+          if 'libvulkan.so' not in needed:
+              raise SystemExit('libggml-vulkan.so does not link the Android Vulkan loader')
+          print('All native dependencies are bundled or provided by Android.')
+          PY
+          echo "Verified AArch64 shared libraries; libvulkan.so is provided by Android at runtime." >> vulkan-needed.txt
+
+      - name: Package native build artifact
+        run: |
+          tar -C "$INSTALL_PREFIX" -czf llama-b9878-vulkan-android-arm64-v8a.tar.gz .
+          sha256sum llama-b9878-vulkan-android-arm64-v8a.tar.gz > SHA256SUMS
+
+      - name: Upload native libraries for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-b9878-vulkan-android-arm64-v8a
+          path: |
+            llama-b9878-vulkan-android-arm64-v8a.tar.gz
+            SHA256SUMS
+            vulkan-needed.txt
+          if-no-files-found: error
+          retention-days: 14
+```
